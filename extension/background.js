@@ -8,6 +8,25 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 let hadHandshakeError = false;
 const attachedTabs = new Map(); // tabId -> boolean
+const consoleLogs = new Map(); // tabId -> Array<{level, text, timestamp}>
+const networkLogs = new Map(); // tabId -> Map<requestId, entry>
+const networkEnabledTabs = new Set(); // tabId
+const MAX_LOGS_PER_TAB = 150;
+
+let cachedConfig = {
+  enabled: false,
+  deviceAllowed: false,
+  serverUrl: "",
+  token: ""
+};
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  if (changes.enabled) cachedConfig.enabled = Boolean(changes.enabled.newValue);
+  if (changes.deviceAllowed) cachedConfig.deviceAllowed = Boolean(changes.deviceAllowed.newValue);
+  if (changes.serverUrl) cachedConfig.serverUrl = changes.serverUrl.newValue || "";
+  if (changes.token) cachedConfig.token = changes.token.newValue || "";
+});
 
 // Initialize on service worker startup
 chrome.runtime.onStartup.addListener(() => {
@@ -38,6 +57,7 @@ async function initFromStorage() {
     serverUrl: "",
     token: ""
   });
+  cachedConfig = { ...config };
 
   if (config.enabled && config.deviceAllowed && config.serverUrl) {
     connectWebSocket(config.serverUrl, config.token);
@@ -73,12 +93,80 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Clean up debugger sessions if tab is closed or detached
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  consoleLogs.delete(tabId);
+  networkLogs.delete(tabId);
+  networkEnabledTabs.delete(tabId);
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId) {
     attachedTabs.delete(source.tabId);
+    networkEnabledTabs.delete(source.tabId);
     console.log(`Debugger detached from tab ${source.tabId}: ${reason}`);
+  }
+});
+
+// Buffer console & network events from attached tabs
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (!tabId) return;
+
+  if (method === "Runtime.consoleAPICalled") {
+    const list = consoleLogs.get(tabId) || [];
+    const text = (params.args || [])
+      .map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type || ""))
+      .join(" ");
+    list.push({
+      level: params.type || "log",
+      text: text.slice(0, 1000),
+      timestamp: params.timestamp || Date.now()
+    });
+    if (list.length > MAX_LOGS_PER_TAB) list.shift();
+    consoleLogs.set(tabId, list);
+  } else if (method === "Runtime.exceptionThrown") {
+    const list = consoleLogs.get(tabId) || [];
+    const details = params.exceptionDetails || {};
+    const msg = details.exception?.description || details.text || "Uncaught exception";
+    list.push({
+      level: "error",
+      text: msg.slice(0, 1000),
+      timestamp: params.timestamp || Date.now()
+    });
+    if (list.length > MAX_LOGS_PER_TAB) list.shift();
+    consoleLogs.set(tabId, list);
+  } else if (method === "Network.requestWillBeSent") {
+    const map = networkLogs.get(tabId) || new Map();
+    if (map.size >= MAX_LOGS_PER_TAB) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+    map.set(params.requestId, {
+      requestId: params.requestId,
+      url: params.request?.url || "",
+      method: params.request?.method || "GET",
+      type: params.type || "Other",
+      status: null,
+      statusText: "",
+      failed: false,
+      errorText: "",
+      timestamp: Date.now()
+    });
+    networkLogs.set(tabId, map);
+  } else if (method === "Network.responseReceived") {
+    const map = networkLogs.get(tabId);
+    const entry = map?.get(params.requestId);
+    if (entry && params.response) {
+      entry.status = params.response.status;
+      entry.statusText = params.response.statusText || "";
+      if (params.type) entry.type = params.type;
+    }
+  } else if (method === "Network.loadingFailed") {
+    const map = networkLogs.get(tabId);
+    const entry = map?.get(params.requestId);
+    if (entry) {
+      entry.failed = true;
+      entry.errorText = params.errorText || "Failed";
+    }
   }
 });
 
@@ -86,6 +174,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 async function detachAllDebuggers() {
   const tabsToDetach = Array.from(attachedTabs.keys());
   attachedTabs.clear();
+  networkEnabledTabs.clear();
   for (const tabId of tabsToDetach) {
     try {
       await chrome.debugger.detach({ tabId });
@@ -95,7 +184,7 @@ async function detachAllDebuggers() {
   }
 }
 
-// Ensure CDP debugger is attached to target tab
+// Ensure CDP debugger is attached to target tab (parallel domain enable)
 async function ensureDebuggerAttached(tabId) {
   if (attachedTabs.get(tabId)) {
     return true;
@@ -103,10 +192,11 @@ async function ensureDebuggerAttached(tabId) {
 
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
-    // Enable essential CDP domains
-    await chrome.debugger.sendCommand({ tabId }, "Page.enable");
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
-    await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
+    await Promise.all([
+      chrome.debugger.sendCommand({ tabId }, "Page.enable"),
+      chrome.debugger.sendCommand({ tabId }, "Runtime.enable"),
+      chrome.debugger.sendCommand({ tabId }, "DOM.enable")
+    ]);
     attachedTabs.set(tabId, true);
     return true;
   } catch (err) {
@@ -307,16 +397,21 @@ async function handleToolRequest(request) {
   const { id, action, params = {} } = request;
 
   try {
-    const { enabled, deviceAllowed } = await chrome.storage.local.get({
-      enabled: false,
-      deviceAllowed: false
-    });
+    if (!cachedConfig.serverUrl) {
+      const stored = await chrome.storage.local.get({
+        enabled: false,
+        deviceAllowed: false,
+        serverUrl: "",
+        token: ""
+      });
+      cachedConfig = { ...stored };
+    }
 
-    if (!enabled) {
+    if (!cachedConfig.enabled) {
       throw new Error("BrowseGemini is currently toggled OFF in Chrome.");
     }
 
-    if (!deviceAllowed) {
+    if (!cachedConfig.deviceAllowed) {
       throw new Error("Gemini is not authorized to connect to this device. Please allow access in the BrowseGemini extension.");
     }
 
@@ -330,6 +425,12 @@ async function handleToolRequest(request) {
         break;
       case "browser_get_elements":
         result = await handleBrowserGetElements(params);
+        break;
+      case "browser_read_page":
+        result = await handleBrowserReadPage(params);
+        break;
+      case "browser_find":
+        result = await handleBrowserFind(params);
         break;
       case "browser_click":
         result = await handleBrowserClick(params);
@@ -346,11 +447,32 @@ async function handleToolRequest(request) {
       case "browser_type":
         result = await handleBrowserType(params);
         break;
+      case "browser_fill":
+        result = await handleBrowserFill(params);
+        break;
+      case "browser_select":
+        result = await handleBrowserSelect(params);
+        break;
       case "browser_shortcut":
         result = await handleBrowserShortcut(params);
         break;
       case "browser_navigate":
         result = await handleBrowserNavigate(params);
+        break;
+      case "browser_wait":
+        result = await handleBrowserWait(params);
+        break;
+      case "browser_eval":
+        result = await handleBrowserEval(params);
+        break;
+      case "browser_console_logs":
+        result = await handleBrowserConsoleLogs(params);
+        break;
+      case "browser_network_logs":
+        result = await handleBrowserNetworkLogs(params);
+        break;
+      case "browser_cookies":
+        result = await handleBrowserCookies(params);
         break;
       default:
         throw new Error(`Unknown browser action: ${action}`);
@@ -431,63 +553,64 @@ async function handleBrowserScreenshot(params) {
   const targetTab = await resolveTargetTab(params.tabId);
   await ensureDebuggerAttached(targetTab.id);
 
-  const result = await chrome.debugger.sendCommand(
-    { tabId: targetTab.id },
-    "Page.captureScreenshot",
-    { format: "jpeg", quality: 80 }
-  );
+  const quality = typeof params.quality === "number" ? Math.min(100, Math.max(20, params.quality)) : 75;
+  const fullPage = Boolean(params.fullPage);
+
+  const [result, layout] = await Promise.all([
+    chrome.debugger.sendCommand(
+      { tabId: targetTab.id },
+      "Page.captureScreenshot",
+      {
+        format: "jpeg",
+        quality,
+        captureBeyondViewport: fullPage,
+        fromSurface: true
+      }
+    ),
+    chrome.debugger.sendCommand({ tabId: targetTab.id }, "Page.getLayoutMetrics")
+  ]);
 
   let base64Data = result.data;
+  const vp = layout.cssVisualViewport || layout.visualViewport || {};
+  let width = vp.clientWidth || 1280;
+  let height = vp.clientHeight || 720;
 
-  const layout = await chrome.debugger.sendCommand(
-    { tabId: targetTab.id },
-    "Page.getLayoutMetrics"
-  );
-  
-  let width = layout.cssVisualViewport ? layout.cssVisualViewport.clientWidth : 1280;
-  let height = layout.cssVisualViewport ? layout.cssVisualViewport.clientHeight : 720;
+  if (fullPage && layout.contentSize) {
+    width = layout.contentSize.width || width;
+    height = layout.contentSize.height || height;
+  }
 
-  try {
-    const binaryStr = atob(base64Data);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
+  // Only decode/resize when the captured image exceeds maxWidth (1280px)
+  const maxWidth = 1280;
+  if (!fullPage && width > maxWidth) {
+    try {
+      const resp = await fetch("data:image/jpeg;base64," + base64Data);
+      const blob = await resp.blob();
+      const bitmap = await createImageBitmap(blob);
+
+      if (bitmap.width > maxWidth) {
+        const scale = maxWidth / bitmap.width;
+        const targetW = maxWidth;
+        const targetH = Math.round(bitmap.height * scale);
+
+        const canvas = new OffscreenCanvas(targetW, targetH);
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+        const resizedBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: quality / 100 });
+        const buf = await resizedBlob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        base64Data = btoa(binary);
+        width = targetW;
+        height = targetH;
+      }
+      bitmap.close();
+    } catch (canvasErr) {
+      console.warn("OffscreenCanvas resize skipped or failed:", canvasErr);
     }
-    const blob = new Blob([bytes], { type: "image/jpeg" });
-    const bitmap = await createImageBitmap(blob);
-
-    let curWidth = bitmap.width;
-    let curHeight = bitmap.height;
-    const maxWidth = 1280;
-
-    if (curWidth > maxWidth) {
-      const scale = maxWidth / curWidth;
-      const targetW = maxWidth;
-      const targetH = Math.round(curHeight * scale);
-
-      const canvas = new OffscreenCanvas(targetW, targetH);
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-      const resizedBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.8 });
-
-      const reader = new FileReader();
-      base64Data = await new Promise((resolve, reject) => {
-        reader.onloadend = () => {
-          const res = reader.result;
-          resolve(res.split(",")[1]);
-        };
-        reader.onerror = reject;
-        reader.readAsDataURL(resizedBlob);
-      });
-
-      width = targetW;
-      height = targetH;
-    } else {
-      width = curWidth;
-      height = curHeight;
-    }
-  } catch (canvasErr) {
-    console.warn("OffscreenCanvas resize skipped or failed:", canvasErr);
   }
 
   return {
@@ -571,15 +694,53 @@ async function handleBrowserGetElements(params) {
   };
 }
 
-// 4. browser_click: trusted Input.dispatchMouseEvent
-async function handleBrowserClick(params) {
-  const { x, y, button = "left", clickCount = 1 } = params;
-  if (x === undefined || y === undefined) {
-    throw new Error("x and y coordinates are required for browser_click");
+// Helper: resolve center (x, y) of a CSS selector (scrolling it into view if needed)
+async function resolveSelectorCenter(tabId, selector) {
+  const res = await chrome.debugger.sendCommand(
+    { tabId },
+    "Runtime.evaluate",
+    {
+      expression: `(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { found: false };
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const r = el.getBoundingClientRect();
+        return {
+          found: true,
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+          width: Math.round(r.width),
+          height: Math.round(r.height)
+        };
+      })()`,
+      returnByValue: true
+    }
+  );
+  if (res.exceptionDetails) {
+    throw new Error(`Selector error: ${res.exceptionDetails.text}`);
   }
+  const val = res.result?.value;
+  if (!val || !val.found) {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  return { x: val.x, y: val.y };
+}
 
+// 4. browser_click: trusted Input.dispatchMouseEvent (supports x/y or CSS selector)
+async function handleBrowserClick(params) {
+  let { x, y, selector, button = "left", clickCount = 1 } = params;
   const targetTab = await resolveTargetTab(params.tabId);
   await ensureDebuggerAttached(targetTab.id);
+
+  if (selector && (x === undefined || y === undefined)) {
+    const pt = await resolveSelectorCenter(targetTab.id, selector);
+    x = pt.x;
+    y = pt.y;
+  }
+
+  if (x === undefined || y === undefined) {
+    throw new Error("Either (x, y) coordinates or selector are required for browser_click");
+  }
 
   const btn = button.toLowerCase();
   const cCount = clickCount || 1;
@@ -917,25 +1078,53 @@ function getKeyMetadata(keyStr) {
 }
 
 // 10. browser_navigate
+function waitForTabComplete(tabId, timeoutMs = 10000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (timedOut) => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve({ timedOut });
+    };
+
+    const listener = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo.status === "complete") {
+        finish(false);
+      }
+    };
+
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
 async function handleBrowserNavigate(params) {
-  const { url } = params;
+  const { url, waitForLoad = true } = params;
   if (!url) throw new Error("url is required for browser_navigate");
 
   const targetTab = await resolveTargetTab(params.tabId);
   const action = url.toLowerCase().trim();
 
   if (action === "back") {
+    const waitPromise = waitForLoad ? waitForTabComplete(targetTab.id) : null;
     await chrome.tabs.goBack(targetTab.id);
+    if (waitPromise) await waitPromise;
     return { navigated: "back", tabId: targetTab.id };
   }
 
   if (action === "forward") {
+    const waitPromise = waitForLoad ? waitForTabComplete(targetTab.id) : null;
     await chrome.tabs.goForward(targetTab.id);
+    if (waitPromise) await waitPromise;
     return { navigated: "forward", tabId: targetTab.id };
   }
 
   if (action === "reload") {
+    const waitPromise = waitForLoad ? waitForTabComplete(targetTab.id) : null;
     await chrome.tabs.reload(targetTab.id);
+    if (waitPromise) await waitPromise;
     return { navigated: "reload", tabId: targetTab.id };
   }
 
@@ -944,8 +1133,421 @@ async function handleBrowserNavigate(params) {
     targetUrl = "https://" + targetUrl;
   }
 
+  const waitPromise = waitForLoad ? waitForTabComplete(targetTab.id) : null;
   await chrome.tabs.update(targetTab.id, { url: targetUrl });
-  return { navigated: targetUrl, tabId: targetTab.id };
+  if (waitPromise) await waitPromise;
+  const updated = await chrome.tabs.get(targetTab.id);
+  return { navigated: updated.url || targetUrl, title: updated.title || "", tabId: targetTab.id };
+}
+
+// -------------------------------------------------------------
+// New High-Speed & Diagnostic Tools
+// -------------------------------------------------------------
+
+// 11. browser_read_page: compact accessibility tree + readable text
+async function handleBrowserReadPage(params) {
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  const mode = (params.mode || "both").toLowerCase(); // "accessibility" | "text" | "both"
+  const maxChars = typeof params.maxChars === "number" ? Math.min(30000, Math.max(500, params.maxChars)) : 12000;
+
+  let treeText = "";
+  let pageText = "";
+
+  if (mode === "accessibility" || mode === "both") {
+    const axRes = await chrome.debugger.sendCommand({ tabId: targetTab.id }, "Accessibility.getFullAXTree", {
+      depth: 8
+    });
+    const nodes = axRes.nodes || [];
+    const lines = [];
+    const skipRoles = new Set(["none", "generic", "InlineTextBox", "StaticText", "LineBreak"]);
+    for (const n of nodes) {
+      if (n.ignored) continue;
+      const role = n.role?.value || "";
+      const name = (n.name?.value || "").replace(/\s+/g, " ").trim();
+      const value = n.value?.value !== undefined ? String(n.value.value) : "";
+      if (skipRoles.has(role) && !name) continue;
+      if (!name && !value && role === "RootWebArea") {
+        lines.push(`[RootWebArea] ${targetTab.title || ""}`);
+        continue;
+      }
+      if (!name && !value && !["textbox", "combobox", "checkbox", "radio", "slider"].includes(role)) continue;
+
+      const props = [];
+      for (const p of n.properties || []) {
+        if (["focused", "disabled", "checked", "selected", "expanded", "required"].includes(p.name) && p.value?.value) {
+          props.push(p.name);
+        }
+      }
+      const propStr = props.length ? ` (${props.join(",")})` : "";
+      const valStr = value ? ` = ${JSON.stringify(value.slice(0, 80))}` : "";
+      lines.push(`[${role}] ${name.slice(0, 120)}${valStr}${propStr}`);
+      if (lines.join("\n").length >= maxChars) break;
+    }
+    treeText = lines.join("\n").slice(0, maxChars);
+  }
+
+  if (mode === "text" || mode === "both") {
+    const evalRes = await chrome.debugger.sendCommand(
+      { tabId: targetTab.id },
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+          const main = document.querySelector('main, article, [role="main"]') || document.body;
+          const raw = (main && main.innerText) ? main.innerText : '';
+          return raw.replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${maxChars});
+        })()`,
+        returnByValue: true
+      }
+    );
+    pageText = evalRes.result?.value || "";
+  }
+
+  return {
+    tabId: targetTab.id,
+    url: targetTab.url,
+    title: targetTab.title,
+    ...(treeText ? { accessibilityTree: treeText } : {}),
+    ...(pageText ? { text: pageText } : {})
+  };
+}
+
+// 12. browser_find: semantic search for elements by text/role/aria-label/placeholder
+async function handleBrowserFind(params) {
+  const { query, limit = 20 } = params;
+  if (!query) throw new Error("query is required for browser_find");
+
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  const maxResults = Math.min(50, Math.max(1, limit));
+  const evalRes = await chrome.debugger.sendCommand(
+    { tabId: targetTab.id },
+    "Runtime.evaluate",
+    {
+      expression: `(() => {
+        const q = ${JSON.stringify(query)}.toLowerCase();
+        const all = document.querySelectorAll('*');
+        const matches = [];
+
+        function getCssSelector(el) {
+          if (el.id) return '#' + CSS.escape(el.id);
+          const testId = el.getAttribute('data-testid');
+          if (testId) return '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
+          const name = el.getAttribute('name');
+          if (name) return el.tagName.toLowerCase() + '[name="' + name.replace(/"/g, '\\\\"') + '"]';
+          const parts = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1 && parts.length < 4) {
+            let part = cur.tagName.toLowerCase();
+            if (cur.parentElement) {
+              const siblings = Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName);
+              if (siblings.length > 1) {
+                part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
+              }
+            }
+            parts.unshift(part);
+            cur = cur.parentElement;
+          }
+          return parts.join(' > ');
+        }
+
+        for (const el of all) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const style = window.getComputedStyle(el);
+          if (style.visibility === 'hidden' || style.display === 'none') continue;
+
+          const directText = Array.from(el.childNodes)
+            .filter(n => n.nodeType === 3)
+            .map(n => n.textContent)
+            .join(' ')
+            .trim();
+          const label = el.getAttribute('aria-label') || '';
+          const placeholder = el.getAttribute('placeholder') || '';
+          const title = el.getAttribute('title') || '';
+          const alt = el.getAttribute('alt') || '';
+          const val = (typeof el.value === 'string') ? el.value : '';
+          const fullText = (el.innerText || '').trim();
+
+          const hay = [directText, label, placeholder, title, alt, val].join(' ').toLowerCase();
+          const matchesDirect = hay.includes(q);
+          const matchesLeaf = el.children.length === 0 && fullText.toLowerCase().includes(q);
+
+          if (matchesDirect || matchesLeaf) {
+            matches.push({
+              tag: el.tagName.toLowerCase(),
+              text: (directText || fullText || label || placeholder || title || alt || val).replace(/\\s+/g, ' ').trim().slice(0, 120),
+              selector: getCssSelector(el),
+              x: Math.round(rect.left + rect.width / 2),
+              y: Math.round(rect.top + rect.height / 2),
+              inViewport: rect.bottom >= 0 && rect.top <= window.innerHeight && rect.right >= 0 && rect.left <= window.innerWidth,
+              role: el.getAttribute('role') || undefined
+            });
+            if (matches.length >= ${maxResults}) break;
+          }
+        }
+        return matches;
+      })()`,
+      returnByValue: true
+    }
+  );
+
+  if (evalRes.exceptionDetails) {
+    throw new Error(`Find script error: ${evalRes.exceptionDetails.text}`);
+  }
+
+  return {
+    tabId: targetTab.id,
+    query,
+    matches: evalRes.result?.value || []
+  };
+}
+
+// 13. browser_fill: focus input (by selector or x/y), optionally clear, and insert text
+async function handleBrowserFill(params) {
+  let { x, y, selector, text, clear = true, pressEnter = false } = params;
+  if (text === undefined || text === null) {
+    throw new Error("text is required for browser_fill");
+  }
+
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  if (selector && (x === undefined || y === undefined)) {
+    const pt = await resolveSelectorCenter(targetTab.id, selector);
+    x = pt.x;
+    y = pt.y;
+  }
+
+  if (x === undefined || y === undefined) {
+    throw new Error("Either selector or (x, y) coordinates are required for browser_fill");
+  }
+
+  // Click to focus
+  await handleBrowserClick({ tabId: targetTab.id, x, y, button: "left", clickCount: 1 });
+
+  if (clear) {
+    // Select all and delete via CDP
+    await handleBrowserShortcut({ tabId: targetTab.id, shortcut: "Ctrl+A" });
+    await handleBrowserShortcut({ tabId: targetTab.id, shortcut: "Backspace" });
+  }
+
+  if (text.length > 0) {
+    await chrome.debugger.sendCommand({ tabId: targetTab.id }, "Input.insertText", { text: String(text) });
+  }
+
+  if (pressEnter) {
+    await handleBrowserShortcut({ tabId: targetTab.id, shortcut: "Enter" });
+  }
+
+  return { filled: true, x, y, length: String(text).length, pressEnter };
+}
+
+// 14. browser_select: select an option in a <select> dropdown by value, label, or index
+async function handleBrowserSelect(params) {
+  const { selector, value, label, index } = params;
+  if (!selector) throw new Error("selector is required for browser_select");
+
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  const evalRes = await chrome.debugger.sendCommand(
+    { tabId: targetTab.id },
+    "Runtime.evaluate",
+    {
+      expression: `(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.tagName.toLowerCase() !== 'select') {
+          return { ok: false, error: 'Select element not found: ' + ${JSON.stringify(selector)} };
+        }
+        const opts = Array.from(el.options);
+        let targetIdx = -1;
+        if (${JSON.stringify(value ?? null)} !== null) {
+          targetIdx = opts.findIndex(o => o.value === ${JSON.stringify(value ?? "")});
+        } else if (${JSON.stringify(label ?? null)} !== null) {
+          const lbl = ${JSON.stringify(label ?? "")}.toLowerCase();
+          targetIdx = opts.findIndex(o => (o.textContent || '').trim().toLowerCase() === lbl);
+        } else if (${typeof index === "number" ? index : -1} >= 0) {
+          targetIdx = ${typeof index === "number" ? index : -1};
+        }
+        if (targetIdx < 0 || targetIdx >= opts.length) {
+          return { ok: false, error: 'Matching option not found' };
+        }
+        el.selectedIndex = targetIdx;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: el.value, label: (opts[targetIdx].textContent || '').trim(), index: targetIdx };
+      })()`,
+      returnByValue: true
+    }
+  );
+
+  const val = evalRes.result?.value;
+  if (!val?.ok) {
+    throw new Error(val?.error || "Failed to select option");
+  }
+  return val;
+}
+
+// 15. browser_wait: wait for selector, text, or fixed ms delay
+async function handleBrowserWait(params) {
+  const { selector, text, timeoutMs = 10000, ms } = params;
+  const targetTab = await resolveTargetTab(params.tabId);
+
+  if (typeof ms === "number" && !selector && !text) {
+    const delay = Math.min(15000, Math.max(50, ms));
+    await new Promise((r) => setTimeout(r, delay));
+    return { waitedMs: delay };
+  }
+
+  await ensureDebuggerAttached(targetTab.id);
+  const maxWait = Math.min(20000, Math.max(200, timeoutMs));
+  const deadline = Date.now() + maxWait;
+
+  while (Date.now() < deadline) {
+    const res = await chrome.debugger.sendCommand(
+      { tabId: targetTab.id },
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+          if (${JSON.stringify(selector || "")}) {
+            const el = document.querySelector(${JSON.stringify(selector || "")});
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const s = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          }
+          if (${JSON.stringify(text || "")}) {
+            return (document.body?.innerText || '').includes(${JSON.stringify(text || "")});
+          }
+          return document.readyState === 'complete';
+        })()`,
+        returnByValue: true
+      }
+    );
+    if (res.result?.value === true) {
+      return { satisfied: true, selector: selector || undefined, text: text || undefined };
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  throw new Error(`Timed out after ${maxWait}ms waiting for ${selector || text || "page ready"}`);
+}
+
+// 16. browser_eval: execute JavaScript in page context and return value
+async function handleBrowserEval(params) {
+  const { expression } = params;
+  if (!expression) throw new Error("expression is required for browser_eval");
+
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  const evalRes = await chrome.debugger.sendCommand(
+    { tabId: targetTab.id },
+    "Runtime.evaluate",
+    {
+      expression: `(async () => { ${expression.includes("return ") ? expression : "return (" + expression + ")"} })()`,
+      awaitPromise: true,
+      returnByValue: true
+    }
+  );
+
+  if (evalRes.exceptionDetails) {
+    const msg = evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text || "Evaluation error";
+    throw new Error(msg);
+  }
+
+  return {
+    tabId: targetTab.id,
+    result: evalRes.result?.value ?? null
+  };
+}
+
+// 17. browser_console_logs: read buffered console logs/errors
+async function handleBrowserConsoleLogs(params) {
+  const { level, clear = false, limit = 50 } = params;
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  let logs = consoleLogs.get(targetTab.id) || [];
+  if (level) {
+    const lvl = level.toLowerCase();
+    logs = logs.filter((l) => l.level.toLowerCase() === lvl);
+  }
+  const sliced = logs.slice(-Math.min(150, Math.max(1, limit)));
+  if (clear) {
+    consoleLogs.set(targetTab.id, []);
+  }
+
+  return {
+    tabId: targetTab.id,
+    count: sliced.length,
+    logs: sliced
+  };
+}
+
+// 18. browser_network_logs: enable Network domain (if needed) and read buffered requests
+async function handleBrowserNetworkLogs(params) {
+  const { urlFilter, clear = false, limit = 50 } = params;
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  if (!networkEnabledTabs.has(targetTab.id)) {
+    await chrome.debugger.sendCommand({ tabId: targetTab.id }, "Network.enable");
+    networkEnabledTabs.add(targetTab.id);
+  }
+
+  const map = networkLogs.get(targetTab.id);
+  let entries = map ? Array.from(map.values()) : [];
+  if (urlFilter) {
+    const f = urlFilter.toLowerCase();
+    entries = entries.filter((e) => e.url.toLowerCase().includes(f));
+  }
+  const sliced = entries.slice(-Math.min(150, Math.max(1, limit)));
+  if (clear && map) {
+    map.clear();
+  }
+
+  return {
+    tabId: targetTab.id,
+    count: sliced.length,
+    requests: sliced
+  };
+}
+
+// 19. browser_cookies: get or delete cookies for the current tab via CDP
+async function handleBrowserCookies(params) {
+  const { action = "get", name, url } = params;
+  const targetTab = await resolveTargetTab(params.tabId);
+  await ensureDebuggerAttached(targetTab.id);
+
+  const targetUrl = url || targetTab.url;
+  if (action === "delete") {
+    if (!name) throw new Error("name is required when action is 'delete'");
+    await chrome.debugger.sendCommand({ tabId: targetTab.id }, "Network.deleteCookies", {
+      name,
+      url: targetUrl
+    });
+    return { deleted: name, url: targetUrl };
+  }
+
+  const res = await chrome.debugger.sendCommand({ tabId: targetTab.id }, "Network.getCookies", {
+    urls: [targetUrl]
+  });
+  return {
+    tabId: targetTab.id,
+    url: targetUrl,
+    cookies: (res.cookies || []).map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      httpOnly: c.httpOnly,
+      secure: c.secure
+    }))
+  };
 }
 
 // -------------------------------------------------------------

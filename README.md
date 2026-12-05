@@ -110,15 +110,24 @@ The server will be running on `http://localhost:8080`.
 | Tool | Description |
 | :--- | :--- |
 | `browser_tabs` | List open tabs, open a new tab, switch tabs, or close a tab |
-| `browser_screenshot` | Capture high-res viewport screenshot with coordinates matching viewport pixels |
+| `browser_screenshot` | Capture viewport or full-page screenshot (`quality`, `fullPage`) |
 | `browser_get_elements` | Returns visible clickable elements with center `(x, y)` coordinates and text labels |
-| `browser_click` | Trusted click at `(x, y)` (left, right, middle, single or double click) |
+| `browser_read_page` | Extracts semantic Accessibility Tree and/or clean readable text without screenshots |
+| `browser_find` | Semantically searches the page for elements by text, aria-label, placeholder, or value |
+| `browser_click` | Trusted click at `(x, y)` or CSS `selector` (left, right, middle, single or double click) |
 | `browser_move_mouse` | Moves mouse cursor to coordinate `(x, y)` |
 | `browser_drag` | Simulates smooth drag-and-drop gesture from `(startX, startY)` to `(endX, endY)` |
 | `browser_scroll` | Dispatches smooth mouse wheel scrolling (horizontal and vertical) |
 | `browser_type` | Types text into focused inputs with optional Enter key press |
+| `browser_fill` | Focuses an input by CSS `selector` or `(x, y)`, clears it, and types new text |
+| `browser_select` | Selects an option in a `<select>` dropdown by value, label, or index |
 | `browser_shortcut` | Hybrid shortcuts (browser-level `Ctrl+T`, `Ctrl+W`, `Alt+Left` + page-level `Ctrl+C`, `Ctrl+V`, `Ctrl+A`) |
-| `browser_navigate` | Navigates to a URL or triggers `back`, `forward`, `reload` |
+| `browser_navigate` | Navigates to a URL (waits for load by default) or triggers `back`, `forward`, `reload` |
+| `browser_wait` | Waits for a CSS `selector` to become visible, `text` to appear, or a fixed `ms` delay |
+| `browser_eval` | Evaluates JavaScript (including `async`/`await`) in the page context |
+| `browser_console_logs` | Reads buffered console logs and uncaught exceptions for the tab |
+| `browser_network_logs` | Monitors and returns recent HTTP/XHR/Fetch requests, status codes, and errors |
+| `browser_cookies` | Reads or deletes cookies for the current tab's URL via CDP |
 
 ---
 

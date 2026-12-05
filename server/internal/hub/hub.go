@@ -46,8 +46,9 @@ func NewHub(adminPassword string) *Hub {
 			CheckOrigin: func(r *http.Request) bool {
 				return true
 			},
-			ReadBufferSize:  1024 * 64,
-			WriteBufferSize: 1024 * 64,
+			ReadBufferSize:    1024 * 64,
+			WriteBufferSize:   1024 * 64,
+			EnableCompression: true,
 		},
 	}
 }
